@@ -16,6 +16,14 @@ v40 is a fix-and-content release on top of v39, driven by two playtests (74 Chin
 - **Still open:** balance after 186 not retuned as a whole; a Lu Zhi start changes the 184/10 picture; the default (young) portraits of Lü Bu, Guan Yu and Zhang Fei are still the v39 originals.
 - Final regression (final4 build, md5 30e523e29cb44dcb55a9e746e7da1724, real clicks, 0 page and 0 console errors): zh Liu Bei 12 months, zh Cao Cao 12, en Cao Cao 12, en Sun Jian 6, Ma Yuanyi flee (zh and en), save panel save/load/export/import/undo, save-code import with no second guide.
 
+### Music (v40 audio layer)
+- New procedural soundtrack (`v40/audio.js`), synthesized live in WebAudio with no audio files: guqin (Karplus-Strong with yin/nao vibrato and slides), xiao/dizi (sine + breath noise + vibrato, legato breaths), bianzhong/qing bells (inharmonic partials), war drums and clapper, pipa (pluck, strum, tremolo) and a soft drone; reverb from feedback delays (no convolution).
+- One pentatonic set with a mode per track: title (yu), map calm in three faction versions (Han court bells in gong, Yellow Turban folk drone in zhi, warlords/independent qin and xiao in shang), map tense, battle, history/event dialogs, ending elegy, plus victory and defeat stingers. Composed phrases (call, answer, cadence) with per-loop variation, loops of about 60–110 s.
+- Triggers: map tense when at least two hold: a hostile neighbour that clearly outguns you, grain nearly gone, divergence 70+, a battle this or last month. Battle music speeds up and thickens as the fight goes on and switches to tremolo and drum rolls while it waits for your order.
+- 1–1.8 s crossfades; silent until your first click; the mute button covers music and sound effects; fades out and pauses when the tab is hidden; 1.4 s lookahead scheduling, 56-voice cap. The old sparse plucks are retired; the wind and all sound effects stay.
+- Settings: separate Music (new, `hmql_music`, default 60) and Sound effects sliders (the old slider; `hmql_volume` / `hmql_vol` still saved).
+- Tests: zh Liu Bei 3 months and en Cao Cao 2 months, both with a battle and a historical anchor, toggling mute and both sliders; a 5-minute run (map, battle setup, live battle, title, map) had no late scheduling, a flat 50 MB JS heap and no growth in audio node count; 0 page errors, 0 console errors.
+
 Per-item reports are kept with the build sources (`v40/fixzh_REPORT.md`, `v40/fixen_REPORT.md`, `v40/portraits_REPORT.md`), not in this repository.
 
 ---
@@ -113,3 +121,12 @@ Per-item reports are kept with the build sources (`v40/fixzh_REPORT.md`, `v40/fi
 - **立绘**：吕布、关羽、张飞的默认（青年）立绘仍是 v39 原画（这次只重画年龄段）；貂蝉不是可选人物，她的图只用于通用槽和年龄段接口。
 - 导入存档码后引导弹出：在本版能构造出的路径（新设备导入后继续、同局面板导入、带着未完成引导导入）都确认不再弹出；原报告的具体复现步骤没有找到；不带 final4 的旧构建在「新设备导入后继续」路径上也没有弹出（work/final4/imp_base.log）。
 - 有意不改：赵慈仍在黄巾一方（186 年南阳起事、杀太守秦颉）；陶谦 184 年前任「幽州刺史」保留（后汉书·陶谦传）。
+
+### 音乐
+- 新增程序化背景音乐（`v40/audio.js`，层顺序在 final4 之后），全部用 WebAudio 现场合成，不加任何音频文件。音色：古琴（Karplus-Strong 拨弦，带吟、猱、上滑、下注）、箫/笛（正弦+气声噪声+颤音，一口气一个音色连贯滑过）、编钟/磬（非整数泛音）、战鼓/堂鼓/板、琵琶（拨、扫、轮指）、低音持续音；混响用反馈延迟，不用卷积。
+- 统一五声音阶（F 宫：F G A C D），各曲换调式：标题羽调、汉室宫调、黄巾徵调、群雄/自立/在野商调、告急与战斗羽调。旋律是写好的乐句（起句、应句、收束），每轮有装饰音、节奏和移位的变化，一轮约 60–110 秒。
+- 曲目与触发：标题（标题/选人界面）；地图·平时（按所属势力分汉室、黄巾、群雄三版）；地图·告急（相邻敌对城且兵力明显不足、粮草见底、偏差 ≥70、本月或上月打过仗，满足两项以上）；战斗（随战况加快加密，停下等你下令时转为轮指加滚鼓；结束时胜/败短乐）；历史大事与人物事件弹窗（钟+琴短引，之后是安静的垫乐）；结局（挽歌）。
+- 切曲交叉淡入淡出 1–1.8 秒；首次点击后才出声；静音按钮同时管音乐和音效；切到别的标签页时淡出并暂停；提前 1.4 秒排程，同时发声上限 56 个，结束的节点自动断开。旧版每 4.6 秒一声的零散古琴停用，风声和全部音效保留。
+- 设置里音量拆成「音乐」和「音效」两条：「音效」就是原来那条（`hmql_volume` / `hmql_vol` 照旧保存），「音乐」是新加的（`hmql_music`，默认 60）。
+- 9 段曲子离线渲染后测过：响度在 -18.1 到 -18.9 LUFS 之间，真峰值都低于 -1.9 dBFS，没有空白段。
+- 测试：中文刘备 3 个月（含一场战斗和一次历史大事）、英文曹操 2 个月（含战斗和历史大事），中途开关静音、调两条音量；5 分钟性能测试（地图→战斗布阵→实战→标题→地图）里排程从未迟到，同时只有一首曲在跑，JS 堆稳定在 50 MB，音频节点数随回收上下浮动、不增长；全程 0 页面错误、0 控制台错误。

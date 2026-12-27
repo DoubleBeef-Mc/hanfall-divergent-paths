@@ -28604,5 +28604,676 @@ setTimeout(tick,500);
 }catch(e){console.error("v40 final4",e)}
 })();
 </script>
+<!-- v40 audio -->
+<script>
+(function(){
+"use strict";
+try{
+/* =====================================================================
+   v40 audio: procedural BGM (古琴 / 箫 / 编钟 / 磬 / 战鼓 / 琵琶 / drone)
+   Everything synthesized in WebAudio. No files.
+   Pitch system: one 五声 set (F gong: F G A C D). Modes pick the home note:
+   宫 F, 商 G, 角 A, 徵 C, 羽 D. Degree 0 = F2, 5 = F3, 10 = F4 ...
+   Tracks: title, calm_han, calm_yellow, calm_wild, tense, battle, event, ending
+   + stingers win / lose. Director picks the track from game state, crossfades.
+   ===================================================================== */
+if(window.__v40audio)return;
+const PENT=[0,2,4,7,9],F2=87.3071;
+function hz(d){const o=Math.floor(d/5),i=((d%5)+5)%5;return F2*Math.pow(2,o+PENT[i]/12)}
+function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function pick(r,arr){return arr[Math.floor(r()*arr.length)%arr.length]}
+const CAP=56;           /* max live sources across all tracks */
+const LOOKAHEAD=1.4;    /* seconds scheduled ahead */
+
+/* ---------------- sample synthesis (cached per engine) ---------------- */
+function ks(sr,freq,dur,o,rnd){
+ /* Karplus-Strong. o.taps 2|3 (3 = darker loop filter), o.bright 0..1 excitation lowpass,
+    o.t60 decay of the fundamental, o.pos pluck position. Returns {data,f0} */
+ const taps=o.taps||2,extra=taps===3?1:0.5;
+ const N=Math.max(3,Math.floor(sr/freq-extra)),f0=sr/(N+extra);
+ const len=Math.floor(sr*dur),y=new Float32Array(len);
+ let lp=0;for(let i=0;i<N&&i<len;i++){lp+=((rnd()*2-1)-lp)*o.bright;y[i]=lp}
+ const p=Math.max(1,Math.round(N*(o.pos||0.14)));
+ for(let i=N-1;i>=p;i--)y[i]-=0.92*y[i-p];
+ let m=0;for(let i=0;i<N;i++)m+=y[i];m/=N;for(let i=0;i<N;i++)y[i]-=m;
+ const rho=Math.pow(0.001,1/((o.t60||3)*f0));
+ if(taps===3){for(let n=N;n<len;n++){const a=y[n-N],b=n-N-1>=0?y[n-N-1]:0,c=n-N-2>=0?y[n-N-2]:0;y[n]+=rho*(0.25*a+0.5*b+0.25*c)}}
+ else{for(let n=N;n<len;n++){const a=y[n-N],b=n-N-1>=0?y[n-N-1]:0;y[n]+=rho*0.5*(a+b)}}
+ /* body: gentle one-pole smoothing + low "wood" thump */
+ if(o.body){let s=0;const k=o.body;for(let n=0;n<len;n++){s+=(y[n]-s)*k;y[n]=s}}
+ let pk=0;for(let n=0;n<len;n++){const v=Math.abs(y[n]);if(v>pk)pk=v}
+ const g=pk>0?0.9/pk:1,fade=Math.floor(sr*0.04);
+ for(let n=0;n<len;n++){let v=y[n]*g;if(n>len-fade)v*=(len-n)/fade;y[n]=v}
+ return {data:y,f0};
+}
+
+function Engine(ctx,dest){
+ const E={ctx,voices:0,late:0,maxVoices:0,tracks:[],rnd:mulberry(1844)};
+ E.out=ctx.createGain();E.out.gain.value=1;E.out.connect(dest);
+ const comp=ctx.createDynamicsCompressor();
+ comp.threshold.value=-14;comp.knee.value=8;comp.ratio.value=6;comp.attack.value=0.005;comp.release.value=0.3;
+ const lim=ctx.createDynamicsCompressor();
+ lim.threshold.value=-4;lim.knee.value=0;lim.ratio.value=20;lim.attack.value=0.001;lim.release.value=0.12;
+ E.bus=ctx.createGain();E.bus.gain.value=1;
+ E.bus.connect(comp);comp.connect(lim);lim.connect(E.out);
+ /* cheap reverb: 4 feedback delays with damping + light cross-feed (no convolution) */
+ E.rvIn=ctx.createGain();
+ const pre=ctx.createDelay(0.2);pre.delayTime.value=0.025;E.rvIn.connect(pre);
+ const rvOut=ctx.createGain();rvOut.gain.value=0.42;rvOut.connect(E.bus);
+ const T=[0.0797,0.1153,0.1517,0.1931],ds=[];
+ T.forEach((t,i)=>{const d=ctx.createDelay(1);d.delayTime.value=t;const lp=ctx.createBiquadFilter();
+  lp.type="lowpass";lp.frequency.value=3000-i*380;lp.Q.value=0.3;const fb=ctx.createGain();fb.gain.value=0.5;
+  pre.connect(d);d.connect(lp);lp.connect(fb);fb.connect(d);
+  const pn=ctx.createStereoPanner();pn.pan.value=[-0.7,0.7,-0.35,0.35][i];lp.connect(pn);pn.connect(rvOut);
+  ds.push({d,lp})});
+ ds.forEach((x,i)=>{const c=ctx.createGain();c.gain.value=0.22;x.lp.connect(c);c.connect(ds[(i+1)%4].d)});
+ /* shared buffers */
+ const sr=ctx.sampleRate;
+ E.noise=ctx.createBuffer(1,sr*2,sr);{const d=E.noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=E.rnd()*2-1}
+ E.cache=new Map();
+ E.sample=function(kind,deg){
+  const key=kind+deg;let s=E.cache.get(key);if(s)return s;
+  const f=hz(deg);let r;
+  if(kind==="qin")r=ks(sr,f,f<160?5:4,{taps:3,bright:0.28,t60:f<160?4.2:3.2,pos:0.13,body:0.55},E.rnd);
+  else if(kind==="pipa")r=ks(sr,f,1.3,{taps:2,bright:0.7,t60:0.75,pos:0.2},E.rnd);
+  else if(kind==="trem"){ /* circular 1 s loop of 轮指 plucks, seamless */
+   const one=ks(sr,f,0.7,{taps:2,bright:0.62,t60:0.42,pos:0.22},E.rnd),L=sr,acc=new Float32Array(L),n=13;
+   for(let k=0;k<n;k++){const st=Math.floor(k*L/n),a=0.75+0.25*E.rnd()*(k%4===0?1.3:1);
+    for(let j=0;j<one.data.length;j++)acc[(st+j)%L]+=one.data[j]*a}
+   let pk=0;for(let i=0;i<L;i++)pk=Math.max(pk,Math.abs(acc[i]));for(let i=0;i<L;i++)acc[i]*=0.9/pk;
+   r={data:acc,f0:one.f0};
+  }
+  const b=ctx.createBuffer(1,r.data.length,sr);b.getChannelData(0).set(r.data);
+  s={buf:b,rate:f/r.f0};E.cache.set(key,s);return s;
+ };
+ E.start=function(name,opts,when,fade){const t=new Track(E,name,opts||{},when,fade);E.tracks.push(t);return t};
+ E.pump=function(now){
+  for(const t of E.tracks)if(!t.stopped&&!t.done){
+   let guard=0;
+   while(t.t<now+LOOKAHEAD&&guard++<8){
+    if(t.t<now){if(now-t.t>0.02)E.late++;t.t=now+0.03}
+    t.step();if(t.done)break;
+   }
+  }
+ };
+ return E;
+}
+
+/* ---------------- a playing track ---------------- */
+function Track(E,name,opts,when,fade){
+ const ctx=E.ctx,def=TR[name];
+ this.E=E;this.ctx=ctx;this.name=name;this.opts=opts;this.def=def;
+ this.rng=mulberry(opts.seed||((Date.now()&0xffff)^name.length*7919));
+ this.g=ctx.createGain();this.g.connect(E.bus);
+ const t0=when==null?ctx.currentTime+0.08:when;
+ this.g.gain.setValueAtTime(0.0001,t0);this.g.gain.linearRampToValueAtTime(1,t0+(fade||1.5));
+ this.send=ctx.createGain();this.send.gain.value=def.rev;this.g.connect(this.send);this.send.connect(E.rvIn);
+ this.in=ctx.createGain();this.in.gain.value=def.trim;this.in.connect(this.g);
+ this.t=t0;this.spb=60/def.bpm;this.srcs=new Set();this.ends=[];this.persist=[];this.buses={};
+ this.param={I:0,paused:false};this.stopped=false;this.done=false;
+ this.gen=def.gen(this,opts);
+}
+const TP=Track.prototype;
+TP.step=function(){
+ const r=this.gen.next();
+ if(r.done){this.done=true;return}
+ this.t+=r.value*this.spb;
+};
+TP.at=function(b){return this.t+b*this.spb};
+TP.bus=function(kind){
+ if(this.buses[kind])return this.buses[kind];
+ const c=this.ctx;let first,last;
+ if(kind==="qin"){const pk=c.createBiquadFilter();pk.type="peaking";pk.frequency.value=230;pk.gain.value=4;pk.Q.value=0.9;
+  const lp=c.createBiquadFilter();lp.type="lowpass";lp.frequency.value=4200;pk.connect(lp);first=pk;last=lp}
+ else if(kind==="pipa"){const hp=c.createBiquadFilter();hp.type="highpass";hp.frequency.value=140;
+  const pk=c.createBiquadFilter();pk.type="peaking";pk.frequency.value=1800;pk.gain.value=3;hp.connect(pk);first=hp;last=pk}
+ else if(kind==="drum"){const lp=c.createBiquadFilter();lp.type="lowpass";lp.frequency.value=2600;first=lp;last=lp}
+ else{const g=c.createGain();first=g;last=g}
+ last.connect(this.in);this.buses[kind]=first;return first;
+};
+TP.reg=function(src,chain,end){
+ const E=this.E;E.voices++;this.ends.push(end);this.srcs.add(src);
+ src.onended=()=>{E.voices--;this.srcs.delete(src);try{chain.forEach(n=>n.disconnect())}catch(e){}};
+};
+TP.full=function(prio,t){
+ /* time-aware voice count: sources still sounding at time t (works live and offline) */
+ if(this.def.noCap)return false;
+ const E=this.E,now=this.ctx.currentTime;let n=0;
+ for(const tr of E.tracks){if(tr.stopped)continue;if(tr.ends.length>160)tr.ends=tr.ends.filter(x=>x>now);for(const x of tr.ends)if(x>t)n++}if(n>E.maxVoices)E.maxVoices=n;return n>=CAP-(prio||0)};
+TP.pan=function(node,p){const pn=this.ctx.createStereoPanner();pn.pan.value=p||0;node.connect(pn);return pn};
+
+/* 古琴 pluck with 吟 / 猱 / 上 / 下 ornaments */
+TP.qin=function(t,deg,dur,o){
+ o=o||{};if(this.full(4,t))return;
+ if(o.orn==="har")return this.har(t,deg,o);
+ const c=this.ctx,s=this.E.sample("qin",deg),src=c.createBufferSource(),g=c.createGain();
+ src.buffer=s.buf;const r0=s.rate,pr=src.playbackRate,v=(o.v||0.8)*0.55;
+ if(o.orn==="up"){pr.setValueAtTime(r0*hz(deg-1)/hz(deg),t);pr.setValueAtTime(r0*hz(deg-1)/hz(deg),t+0.05);pr.exponentialRampToValueAtTime(r0,t+0.22)}
+ else pr.setValueAtTime(r0,t);
+ if((o.orn==="yin"||o.orn==="nao")&&dur>0.5){
+  const n=48,len=Math.min(dur-0.25,3),depth=o.orn==="yin"?0.0055:0.016,rate=o.orn==="yin"?5.2:2.8,cv=new Float32Array(n);
+  for(let i=0;i<n;i++){const x=i/(n-1)*len;cv[i]=r0*(1+depth*Math.sin(2*Math.PI*rate*x)*(1-x/len*0.6))}
+  cv[n-1]=r0;pr.setValueCurveAtTime(cv,t+0.25,len);
+ }
+ if(o.orn==="down"&&dur>0.5){pr.setValueAtTime(r0,t+dur*0.55);pr.exponentialRampToValueAtTime(r0*hz(deg-1)/hz(deg),t+dur*0.55+0.25)}
+ g.gain.setValueAtTime(v,t);
+ const rel=t+Math.max(dur,0.3);g.gain.setValueAtTime(v,rel);g.gain.setTargetAtTime(0,rel,0.18);
+ const out=this.pan(g,o.pan!=null?o.pan:-0.12);src.connect(g);out.connect(this.bus("qin"));
+ src.start(t);src.stop(rel+1.1);this.reg(src,[src,g,out],rel+1.1);
+};
+/* 泛音 harmonics: pure, bell-like */
+TP.har=function(t,deg,o){
+ const c=this.ctx,f=hz(deg),v=(o&&o.v||0.6)*0.11,g=c.createGain(),a=c.createOscillator(),b=c.createOscillator(),gb=c.createGain();
+ a.frequency.value=f;b.frequency.value=f*2;gb.gain.value=0.18;
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v,t+0.006);g.gain.setTargetAtTime(0,t+0.01,0.75);
+ a.connect(g);b.connect(gb);gb.connect(g);const out=this.pan(g,o&&o.pan!=null?o.pan:0.2);out.connect(this.bus("qin"));
+ a.start(t);b.start(t);a.stop(t+4);b.stop(t+4);this.reg(a,[a,g,out],t+4);this.reg(b,[b,gb],t+4);
+};
+/* 箫 / 笛: one breath = one voice gliding through the notes */
+TP.xiao=function(t,notes,o){
+ o=o||{};if(this.full(10,t))return 0;
+ const c=this.ctx,spb=this.spb,lvl=(o.v||0.7)*0.16,di=!!o.di,oct=0;
+ const a=c.createOscillator(),b=c.createOscillator(),ga=c.createGain(),gb=c.createGain(),amp=c.createGain();
+ a.type="sine";b.type=di?"sawtooth":"triangle";gb.gain.value=di?0.035:0.10;
+ const lfo=c.createOscillator(),lg=c.createGain();lfo.frequency.value=di?5.8:5.0;lg.gain.value=0;
+ lfo.connect(lg);lg.connect(a.frequency);lg.connect(b.frequency);
+ const ns=c.createBufferSource();ns.buffer=this.E.noise;ns.loop=true;
+ const bp=c.createBiquadFilter();bp.type="bandpass";bp.Q.value=1.4;const gn=c.createGain();gn.gain.value=0;
+ ns.connect(bp);bp.connect(gn);
+ a.connect(ga);b.connect(gb);ga.connect(amp);gb.connect(amp);gn.connect(amp);
+ let lp=null;if(di){lp=c.createBiquadFilter();lp.type="lowpass";lp.frequency.value=3800;amp.connect(lp)}
+ const out=this.pan(lp||amp,o.pan!=null?o.pan:0.18);out.connect(this.bus("xiao"));
+ amp.gain.setValueAtTime(0,t);
+ let x=0,prevOn=false;
+ notes.forEach((n,i)=>{
+  const deg=n[0],dur=n[1]*spb,tt=t+x;x+=dur;
+  if(deg==null){amp.gain.setTargetAtTime(0,tt,0.05);gn.gain.setTargetAtTime(0,tt,0.05);lg.gain.setTargetAtTime(0,tt,0.05);prevOn=false;return}
+  const f=hz(deg+oct),slur=n[2]==="s";
+  if(!prevOn||!slur){a.frequency.setValueAtTime(f,tt);b.frequency.setValueAtTime(f,tt)}
+  if(prevOn&&slur){a.frequency.setTargetAtTime(f,tt,0.035);b.frequency.setTargetAtTime(f,tt,0.035)}
+  bp.frequency.setValueAtTime(Math.min(f*2.2,7000),tt);
+  if(!prevOn){amp.gain.setTargetAtTime(lvl,tt,0.09)}
+  else if(!slur){amp.gain.setTargetAtTime(lvl*0.5,tt,0.012);amp.gain.setTargetAtTime(lvl,tt+0.045,0.03)}
+  const acc=n[3]||1;if(acc!==1)amp.gain.setTargetAtTime(lvl*acc,tt+0.06,0.2);
+  gn.gain.setTargetAtTime(lvl*(di?0.32:0.55),tt,0.01);gn.gain.setTargetAtTime(lvl*(di?0.07:0.13),tt+0.07,0.08);
+  lg.gain.setTargetAtTime(0,tt,0.03);
+  if(dur>0.45)lg.gain.setTargetAtTime(f*(n[2]==="v"?0.016:0.0075),tt+Math.min(0.38,dur*0.4),0.25);
+  prevOn=true;
+ });
+ const end=t+x;amp.gain.setTargetAtTime(0,end-0.08,0.11);gn.gain.setTargetAtTime(0,end-0.1,0.08);
+ [a,b,lfo,ns].forEach(s=>s.start(t));[a,b,lfo,ns].forEach(s=>s.stop(end+0.9));
+ const e9=end+0.9;this.reg(a,[a,ga,amp,out].concat(lp?[lp]:[]),e9);this.reg(b,[b,gb],e9);this.reg(lfo,[lfo,lg],e9);this.reg(ns,[ns,bp,gn],e9);
+ return x;
+};
+/* 编钟 (kind "bell") / 磬 (kind "qing"): inharmonic partials */
+const BELL={bell:{r:[0.5,1,1.183,1.506,2.0,2.66],a:[0.32,1,0.42,0.22,0.3,0.1],d:[3.2,2.6,1.9,1.4,1.1,0.7]},
+ qing:{r:[1,2.32,4.25,6.63],a:[1,0.42,0.18,0.07],d:[1.5,0.8,0.45,0.25]}};
+TP.bell=function(t,deg,o){
+ o=o||{};if(this.full(8,t))return;
+ const c=this.ctx,k=BELL[o.kind||"bell"],f=hz(deg),v=(o.v||0.7)*(o.kind==="qing"?0.13:0.10),sum=c.createGain();
+ sum.gain.value=v;const out=this.pan(sum,o.pan!=null?o.pan:-0.25);out.connect(this.bus("bell"));
+ const nn=(this.full(16,t)?3:k.r.length);
+ for(let i=0;i<nn;i++){
+  const fr=f*k.r[i];if(fr>9000)continue;
+  const os=c.createOscillator(),g=c.createGain();os.frequency.value=fr*(1+(i?0.0015*i:0));
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(k.a[i],t+0.004);g.gain.setTargetAtTime(0,t+0.006,k.d[i]/3.2);
+  os.connect(g);g.connect(sum);os.start(t);os.stop(t+k.d[i]*1.6+0.2);
+  this.reg(os,i===0?[os,g,sum,out]:[os,g],t+k.d[i]*1.6+0.2);
+ }
+};
+/* 战鼓 / 堂鼓 / 板 */
+TP.drum=function(t,kind,v){
+ if(this.full(kind==="big"?2:12,t))return;
+ const c=this.ctx;v=v==null?0.8:v;
+ if(kind==="ban"){ /* clapper */
+  const ns=c.createBufferSource();ns.buffer=this.E.noise;const bp=c.createBiquadFilter();bp.type="bandpass";bp.frequency.value=2300;bp.Q.value=2.5;
+  const g=c.createGain();g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v*0.32,t+0.002);g.gain.setTargetAtTime(0,t+0.003,0.018);
+  ns.connect(bp);bp.connect(g);const out=this.pan(g,0.3);out.connect(this.bus("drum"));
+  const off=this.rng()*1.5;ns.start(t,off);ns.stop(t+0.15);this.reg(ns,[ns,bp,g,out],t+0.15);return;
+ }
+ const big=kind==="big",f1=big?88:150,f2=big?47:92,dec=big?0.55:0.22;
+ const os=c.createOscillator(),g=c.createGain();
+ os.frequency.setValueAtTime(f1,t);os.frequency.exponentialRampToValueAtTime(f2,t+dec*0.6);
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v*(big?0.85:0.42),t+0.004);g.gain.setTargetAtTime(0,t+0.01,dec/3);
+ os.connect(g);const out=this.pan(g,big?0:-0.2);out.connect(this.bus("drum"));os.start(t);os.stop(t+dec*2.2);this.reg(os,[os,g,out],t+dec*2.2);
+ const ns=c.createBufferSource();ns.buffer=this.E.noise;const lp=c.createBiquadFilter();lp.type="lowpass";lp.frequency.value=big?700:1500;
+ const gn=c.createGain();gn.gain.setValueAtTime(0,t);gn.gain.linearRampToValueAtTime(v*(big?0.30:0.22),t+0.002);gn.gain.setTargetAtTime(0,t+0.004,big?0.05:0.03);
+ ns.connect(lp);lp.connect(gn);gn.connect(out);ns.start(t,this.rng()*1.5);ns.stop(t+0.3);this.reg(ns,[ns,lp,gn],t+0.3);
+};
+TP.roll=function(t,beats,v0,v1){const n=Math.round(beats*4);for(let i=0;i<n;i++)this.drum(t+i*this.spb/4,"small",v0+(v1-v0)*i/n)};
+/* 琵琶 pluck / 扫 strum / 轮 tremolo */
+TP.pipa=function(t,deg,o){
+ o=o||{};if(this.full(10,t))return;
+ const c=this.ctx,s=this.E.sample("pipa",deg),src=c.createBufferSource(),g=c.createGain();
+ src.buffer=s.buf;src.playbackRate.setValueAtTime(s.rate,t);
+ if(o.bend)src.playbackRate.exponentialRampToValueAtTime(s.rate*hz(deg+o.bend)/hz(deg),t+0.18);
+ g.gain.value=(o.v||0.7)*0.33;src.connect(g);const out=this.pan(g,o.pan!=null?o.pan:0.28);out.connect(this.bus("pipa"));
+ src.start(t);src.stop(t+1.3);this.reg(src,[src,g,out],t+1.3);
+};
+TP.strum=function(t,degs,v){degs.forEach((d,i)=>this.pipa(t+i*0.016,d,{v:(v||0.7)*(1-i*0.08),pan:0.15+i*0.08}))};
+TP.trem=function(t,deg,dur,o){
+ o=o||{};if(this.full(8,t))return;
+ const c=this.ctx,s=this.E.sample("trem",deg),src=c.createBufferSource(),g=c.createGain();
+ src.buffer=s.buf;src.loop=true;src.playbackRate.setValueAtTime(s.rate,t);
+ if(o.to!=null){src.playbackRate.setValueAtTime(s.rate,t+dur*0.6);src.playbackRate.exponentialRampToValueAtTime(s.rate*hz(o.to)/hz(deg),t+dur*0.9)}
+ const v=(o.v||0.7)*0.25,v1=o.cresc?v*1.6:v;
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v*0.7,t+0.06);g.gain.linearRampToValueAtTime(v1,t+dur*0.85);
+ g.gain.setTargetAtTime(0,t+dur,0.06);
+ src.connect(g);const out=this.pan(g,o.pan!=null?o.pan:0.3);out.connect(this.bus("pipa"));
+ src.start(t,this.rng()*0.9);src.stop(t+dur+0.4);this.reg(src,[src,g,out],t+dur+0.4);
+};
+/* soft drone (persistent until the track stops) */
+TP.drone=function(t,degs,lvl,bright){
+ const c=this.ctx,g=c.createGain(),lp=c.createBiquadFilter();lp.type="lowpass";lp.frequency.value=bright||420;lp.Q.value=0.4;
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(lvl,t+4);
+ const lfo=c.createOscillator(),lg=c.createGain();lfo.frequency.value=0.09;lg.gain.value=lvl*0.3;lfo.connect(lg);lg.connect(g.gain);
+ const nodes=[lfo];
+ degs.forEach((d,i)=>{const f=hz(d);
+  const a=c.createOscillator();a.type="sawtooth";a.frequency.value=f*(1+0.0012*i);
+  const b=c.createOscillator();b.type="sine";b.frequency.value=f*1.0021;
+  const ga=c.createGain();ga.gain.value=0.05;const gb=c.createGain();gb.gain.value=0.20;
+  a.connect(ga);ga.connect(lp);b.connect(gb);gb.connect(lp);nodes.push(a,b)});
+ lp.connect(g);g.connect(this.bus("drone"));nodes.forEach(n=>n.start(t));
+ const h={g,nodes,lvl,set:(v,at,tc)=>{g.gain.setTargetAtTime(v,at,tc||1.2);lg.gain.setTargetAtTime(v*0.3,at,tc||1.2)}};
+ this.persist.push(h);return h;
+};
+/* play a phrase on an instrument; returns its length in beats */
+TP.line=function(inst,ph,b0,o){
+ o=o||{};let x=0;
+ if(inst==="xiao"||inst==="di"){const notes=ph;this.xiao(this.at(b0||0),notes,Object.assign({di:inst==="di"},o));return ph.reduce((s,n)=>s+n[1],0)}
+ for(const n of ph){
+  const t=this.at((b0||0)+x),dur=n[1]*this.spb;
+  if(n[0]!=null){
+   if(inst==="qin")this.qin(t,n[0]+(o.oct||0),dur+(o.legato||0.25),{orn:n[2],v:(o.v||0.8)*(n[3]||1),pan:o.pan});
+   else if(inst==="har")this.har(t,n[0],{v:(o.v||0.6)*(n[3]||1),pan:o.pan});
+   else if(inst==="pipa"){if(n[2]==="t")this.trem(t,n[0],dur,{v:o.v,to:n[4],cresc:n[3]==="c"});else this.pipa(t,n[0],{v:(o.v||0.7)*(typeof n[3]==="number"?n[3]:1),bend:n[2]==="b"?1:0})}
+   else if(inst==="bell"||inst==="qing")this.bell(t,n[0],{kind:inst,v:o.v});
+  }
+  x+=n[1];
+ }
+ return x;
+};
+TP.dispose=function(fade){
+ if(this.stopped)return;this.stopped=true;
+ const c=this.ctx,now=c.currentTime,g=this.g.gain;fade=fade||1.5;
+ try{g.cancelScheduledValues(now);g.setValueAtTime(g.value,now);g.linearRampToValueAtTime(0,now+fade)}catch(e){}
+ const kill=()=>{
+  this.srcs.forEach(s=>{try{s.stop()}catch(e){}});
+  this.persist.forEach(h=>h.nodes.forEach(n=>{try{n.stop()}catch(e){}try{n.disconnect()}catch(e){}}));
+  this.persist=[];
+  setTimeout(()=>{try{this.g.disconnect();this.send.disconnect();this.in.disconnect()}catch(e){}
+   const i=this.E.tracks.indexOf(this);if(i>=0)this.E.tracks.splice(i,1)},400);
+ };
+ setTimeout(kill,(fade+0.25)*1000);
+};
+
+/* ---------------- phrase variation helpers ---------------- */
+function V(ph){return ph.map(n=>n.slice())}
+function sh(ph,k){return ph.map(n=>{const m=n.slice();if(m[0]!=null)m[0]+=k;return m})}
+function orn(T,ph,p){const r=T.rng;return ph.map((n,i)=>{const m=n.slice();
+ if(m[0]!=null&&!m[2]&&m[1]>=1.5&&r()<p)m[2]=r()<0.6?"yin":"nao";
+ else if(m[0]!=null&&!m[2]&&i>0&&ph[i-1][0]!=null&&ph[i-1][0]===m[0]-1&&r()<p*0.5)m[2]="up";
+ return m})}
+function grace(T,ph,p){const r=T.rng,o=[];ph.forEach((n,i)=>{
+ if(n[0]!=null&&n[1]===1&&!n[2]&&r()<p&&i<ph.length-1&&ph[i+1][0]!=null){const nx=ph[i+1][0],step=nx>n[0]?1:-1;o.push([n[0],0.5]);o.push([n[0]+(nx===n[0]?1:step),0.5])}
+ else o.push(n.slice())});return o}
+function dot(T,ph,p){const r=T.rng,o=[];for(let i=0;i<ph.length;i++){const a=ph[i],b=ph[i+1];
+ if(b&&a[1]===0.5&&b[1]===0.5&&a[0]!=null&&b[0]!=null&&r()<p){o.push([a[0],0.75,a[2]]);o.push([b[0],0.25,b[2]]);i++}else o.push(a.slice())}return o}
+function vary(T,ph,amt){return orn(T,dot(T,grace(T,ph,amt*0.5),amt*0.4),amt)}
+function len(ph){return ph.reduce((s,n)=>s+n[1],0)}
+
+/* ---------------- the compositions ---------------- */
+const TR={};
+/* 1. 标题: 羽 mode on D, solemn qin + xiao */
+TR.title={bpm:54,trim:0.507,rev:0.55,gen:function*(T){
+ T.drone(T.t,[-1,2],0.05,360);
+ const A=[[9,1],[12,1,"up"],[11,0.5],[10,0.5],[9,2,"yin"],[7,1],[9,2,"nao"]];
+ const R=[[12,1.5],[14,0.5,"s"],[13,1],[12,1,"s"],[11,1],[12,3,"v"]];
+ const B=[[7,1],[8,0.5],[9,0.5],[10,1,"up"],[12,1],[11,1],[10,0.5],[9,0.5],[8,2,"yin"]];
+ const C=[[12,1],[14,1,"up"],[13,0.5],[12,0.5],[11,1],[12,2,"yin"],[10,1],[11,1]];
+ const Xc=[[10,1],[11,1,"s"],[12,2],[11,1],[10,0.5,"s"],[8,0.5,"s"],[9,2,"v"]];
+ const Qc=[[4,2],[2,2],[3,2],[4,2,"nao"]];
+ const HAR=[[14,1],[12,1],[11,0.5],[12,0.5],[9,2],[11,1],[12,2]];
+ let loop=0;
+ while(true){
+  /* intro: low bell + harmonics */
+  T.bell(T.t,4,{v:0.55});T.line("har",[[14,1],[12,1],[9,2]],0,{v:0.7});yield 4;
+  T.line("qin",loop?vary(T,A,0.5):A,0);T.qin(T.t,4,3,{v:0.45});yield 8;
+  T.line("xiao",loop?vary(T,R,0.3):R,0);T.line("qin",[[2,4],[4,4]],0,{v:0.4});yield 8;
+  T.line("qin",loop?vary(T,B,0.5):B,0);yield 8;
+  T.line("xiao",Xc,0);T.line("qin",Qc,0,{v:0.5});yield 8;
+  T.line("har",loop%2?sh(HAR,-2):HAR,0,{v:0.65});T.bell(T.at(4),9,{kind:"qing",v:0.4});yield 8;
+  T.line("qin",sh(vary(T,A,0.6),T.rng()<0.5?2:0),0);yield 8;
+  T.line("xiao",vary(T,C,0.3).map(n=>[n[0],n[1],n[2]==="up"?"s":undefined]),0);T.line("qin",[[4,2],[7,2],[3,4]],0,{v:0.42});yield 8;
+  T.line("qin",vary(T,C,0.5),0);yield 8;
+  T.line("xiao",Xc,0);T.line("qin",Qc,0,{v:0.5});T.bell(T.at(6),4,{v:0.4});yield 10;
+  loop++;
+ }
+}};
+/* 2a. 地图·平时·汉室: 宫 mode on F, qin + court bells/磬 */
+TR.calm_han={bpm:66,trim:0.759,rev:0.45,gen:function*(T){
+ T.drone(T.t,[0,3],0.035,380);
+ const A=[[10,1],[12,0.5],[13,0.5],[15,1,"up"],[14,0.5],[13,0.5],[12,1],[13,1],[10,2,"yin"]];
+ const B=[[13,1],[12,1],[11,0.5],[10,0.5],[8,1,"up"],[10,1],[11,1],[12,2]];
+ const C=[[11,1],[12,0.5],[11,0.5],[10,1],[8,1],[7,1,"up"],[8,1],[10,2,"yin"]];
+ const D=[[15,1.5],[14,0.5],[13,1],[15,1],[17,2,"yin"],[15,1],[13,1]];
+ const BASS=[[5,2],[3,2],[5,4]],BASS2=[[3,2],[2,2],[0,4]];
+ let loop=0;
+ while(true){
+  T.bell(T.t,5,{v:0.6});T.bell(T.at(0.02),10,{v:0.35,pan:0.3});
+  T.line("qin",loop?vary(T,A,0.45):A,0);T.line("qin",BASS,0,{v:0.38,pan:-0.3});yield 8;
+  T.line("qin",loop?vary(T,B,0.45):B,0);T.bell(T.at(6),12,{kind:"qing",v:0.4});yield 8;
+  T.line("qin",loop%2?sh(vary(T,A,0.5),-3):vary(T,A,0.3),0);T.line("qin",BASS2,0,{v:0.38,pan:-0.3});yield 8;
+  T.line("qin",C,0);T.bell(T.at(7),5,{v:0.45});yield 8;
+  /* bells answer: 编钟 call and response */
+  T.line("bell",[[10,1],[12,1],[13,2],[12,1],[10,1],[8,2]],0,{v:0.5});T.line("har",[[15,2],[17,2],[15,4]],0,{v:0.5});yield 8;
+  T.line("qin",vary(T,D,0.5),0);T.line("qin",BASS,0,{v:0.36,pan:-0.3});yield 8;
+  T.line("qin",vary(T,B,0.5),0);yield 8;
+  T.line("qin",vary(T,C,0.4),0);T.line("qing",[[null,6],[10,2]],0,{v:0.45});yield 8;
+  T.line("har",[[15,1],[13,1],[12,2],[10,4]],0,{v:0.5});yield 8;
+  loop++;
+ }
+}};
+/* 2b. 地图·平时·黄巾: 徵 mode on C, folk xiao over drone, 板 + hand drum */
+TR.calm_yellow={bpm:72,trim:0.617,rev:0.35,gen:function*(T){
+ T.drone(T.t,[-2,3,6],0.06,520);
+ const A=[[8,1],[10,1],[11,0.5],[10,0.5],[8,1],[7,1],[8,0.5,"s"],[10,0.5,"s"],[11,2]];
+ const B=[[13,1],[11,0.5,"s"],[10,0.5,"s"],[11,1],[8,1],[10,1],[8,0.5],[7,0.5],[8,2,"v"]];
+ const C=[[11,0.5],[13,0.5],[15,1],[13,0.5,"s"],[11,0.5],[10,1],[11,0.5],[10,0.5],[8,1],[7,1],[8,1]];
+ const OST=[[3,1],[6,1],[8,1],[6,1]];
+ const beat=(bars,dens)=>{for(let b=0;b<bars*4;b++){T.drum(T.at(b),b%4===0?"big":"small",b%4===0?0.32:0.18);if(dens&&b%2===1)T.drum(T.at(b+0.5),"ban",0.5)}};
+ let loop=0;
+ while(true){
+  T.line("qin",OST.concat(OST),0,{v:0.5});beat(2,0);yield 8;
+  T.line("xiao",loop?grace(T,A,0.3):A,0);T.line("qin",OST.concat(OST),0,{v:0.45});beat(2,1);yield 8;
+  T.line("xiao",B,0);T.line("qin",OST.concat([[3,1],[6,1],[8,2]]),0,{v:0.45});beat(2,1);yield 8;
+  T.line("qin",vary(T,sh(A,0),0.5),0);beat(2,0);yield 8;
+  T.line("xiao",vary(T,C,0.2),0);T.line("qin",OST.concat(OST),0,{v:0.45});beat(2,1);yield 8;
+  T.line("xiao",B,0);T.line("qin",[[6,2],[3,2],[6,2],[8,2]],0,{v:0.45});beat(2,1);yield 8;
+  T.line("qin",[[8,2,"nao"],[6,1],[5,1],[3,4,"yin"]],0,{v:0.6});T.drum(T.t,"big",0.3);yield 8;
+  loop++;
+ }
+}};
+/* 2c. 地图·平时·群雄/自立/在野: 商 mode on G, qin with xiao answers */
+TR.calm_wild={bpm:63,trim:0.668,rev:0.45,gen:function*(T){
+ T.drone(T.t,[1,6],0.04,380);
+ const A=[[11,1],[13,1],[14,0.5],[13,0.5],[11,1],[10,1,"up"],[11,3,"yin"]];
+ const R=[[14,1],[16,1,"s"],[14,1],[13,1,"s"],[11,2],[13,2,"v"]];
+ const B=[[9,1],[10,1],[11,0.5],[13,0.5],[11,1],[9,1],[8,1],[6,2,"yin"]];
+ const C=[[13,1],[14,0.5],[13,0.5],[11,1],[10,0.5],[9,0.5],[10,1,"up"],[11,3,"nao"]];
+ let loop=0;
+ while(true){
+  T.line("qin",loop?vary(T,A,0.5):A,0);T.line("qin",[[1,4],[6,4]],0,{v:0.36,pan:-0.3});yield 9;
+  T.line("xiao",R,0);T.line("qin",[[6,2],[8,2],[6,4]],0,{v:0.36,pan:-0.3});yield 8;
+  T.line("qin",loop?vary(T,B,0.5):B,0);yield 8;
+  T.line("qin",vary(T,C,0.4),0);T.bell(T.at(7),6,{kind:"qing",v:0.35});yield 9;
+  T.line("har",[[16,1],[14,1],[13,1],[11,1],[13,2],[11,2]],0,{v:0.55});yield 8;
+  T.line("xiao",vary(T,sh(R,-2),0.3).map(n=>[n[0],n[1],n[2]==="yin"?"v":n[2]]),0);T.line("qin",[[1,4],[3,4]],0,{v:0.36});yield 8;
+  T.line("qin",sh(vary(T,A,0.5),T.rng()<0.5?-2:0),0);yield 9;
+  T.line("qin",C,0);T.line("qin",[[1,4],[6,5]],0,{v:0.36,pan:-0.3});yield 9;
+  loop++;
+ }
+}};
+/* 3. 地图·告急: 羽 mode, pipa tremolo + low drums heartbeat */
+TR.tense={bpm:78,trim:0.767,rev:0.4,gen:function*(T){
+ T.drone(T.t,[-1,2],0.06,300);
+ const LINES=[[[12,4,"t"],[11,2,"t"],[10,2,"t"]],[[9,3,"t"],[7,1],[9,4,"t","c"]],
+  [[14,2,"t"],[12,2,"t"],[13,4,"t",0,12]],[[12,3,"t"],[11,1],[9,4,"t","c"]]];
+ const OST=[[4,1],[7,0.5],[4,0.5],[9,1],[7,1]];
+ let bar=0;
+ while(true){
+  const ph=bar%16;
+  /* heartbeat drums */
+  for(let i=0;i<2;i++){T.drum(T.at(i*4),"big",0.38);T.drum(T.at(i*4+0.5),"big",0.22);T.drum(T.at(i*4+2.5),"small",0.22);
+   if(ph>=8)T.drum(T.at(i*4+3.5),"small",0.16)}
+  if(ph<4){T.line("qin",OST.concat(OST),0,{v:0.5,legato:0.1})}
+  else{const L=LINES[(Math.floor(ph/4)-1+Math.floor(bar/16))%4];T.line("pipa",L,0,{v:0.65});
+   T.line("qin",[[4,2],[2,2],[4,2],[3,2]],0,{v:0.42,legato:0.1})}
+  if(ph===14)T.bell(T.t,4,{v:0.4});
+  if(ph===15)T.roll(T.at(6),2,0.1,0.3);
+  bar+=2;yield 8;
+ }
+}};
+/* 4. 战斗: drums + pipa, intensity T.param.I (0..1), order pause = T.param.paused */
+TR.battle={bpm:108,trim:0.36,rev:0.28,gen:function*(T){
+ const dr=T.drone(T.t,[-1,2],0.05,320);
+ const RIFF=[[[9,0.5],[9,0.5],[12,0.5],[11,0.5],[9,1],[7,1]],[[12,0.5],[14,0.5],[12,0.5],[11,0.5],[12,2,"t"]],
+  [[14,0.5],[12,0.5],[11,0.5],[12,0.5],[9,1],[11,0.5],[12,0.5]],[[9,2,"t","c"],[12,1,"t"],[9,1]]];
+ const DI=[[14,1],[16,0.5,"s"],[17,0.5,"s"],[19,2,"v"]],DI2=[[19,1],[17,0.5,"s"],[16,0.5],[14,2,"v"]];
+ let bar=0;
+ while(true){
+  const I=Math.max(0,Math.min(1,T.param.I||0)),P=!!T.param.paused,hi=P?1:I;
+  T.spb=60/(108+hi*18);
+  const ph=bar%4;
+  dr.set(0.04+hi*0.05,T.t,0.8);
+  if(P){ /* waiting for an order: suspended tremolo + rolling drums */
+   T.trem(T.t,ph%2?12:14,4*T.spb,{v:0.7,cresc:true});T.trem(T.t,7,4*T.spb,{v:0.45,pan:-0.2});
+   T.roll(T.t,4,0.12,0.42);T.drum(T.t,"big",0.8);T.drum(T.at(2),"big",0.6);
+  }else{
+   /* drums */
+   T.drum(T.t,"big",0.85);T.drum(T.at(2),"big",0.7);
+   if(hi>0.35)T.drum(T.at(3.5),"big",0.55);
+   for(let b=0;b<4;b++){if(b%2===1)T.drum(T.at(b),"ban",0.55+hi*0.2);if(hi>0.25)T.drum(T.at(b+0.5),"small",0.2+hi*0.2)}
+   if(ph===3&&hi>0.55)T.roll(T.at(2),2,0.15,0.45);
+   /* pipa */
+   if(ph===0)T.strum(T.t,[4,7,9],0.75);
+   T.line("pipa",RIFF[ph],0,{v:0.6+hi*0.2});
+   if(hi>0.6&&ph===2)T.trem(T.t,7,4*T.spb,{v:0.4,pan:-0.25});
+   if(hi>0.72&&(bar%8===1||bar%8===5))T.line("di",bar%8===1?DI:DI2,0,{v:0.55});
+   if(bar%16===15)T.bell(T.at(3),4,{v:0.45});
+  }
+  bar++;yield 4;
+ }
+}};
+/* 5. 历史大事: bell + qin sting, then a quiet bed */
+TR.event={bpm:50,trim:1.416,rev:0.6,gen:function*(T){
+ T.bell(T.t,4,{v:0.8});T.bell(T.at(0.01),9,{v:0.5,pan:0.3});T.bell(T.at(0.75),12,{v:0.4,pan:0.35});
+ T.qin(T.at(0.25),4,2,{v:0.6});T.qin(T.at(0.4),9,2,{v:0.6});T.qin(T.at(0.55),12,3,{v:0.7,orn:"yin"});
+ T.drone(T.at(1),[-1,4],0.045,330);
+ yield 4;
+ const M=[[[14,2],[12,2],[11,4]],[[12,2],[9,2],[11,4]],[[9,2],[11,2],[12,4]],[[14,1],[13,1],[12,2],[9,4]]];
+ let i=0;
+ while(true){
+  T.line("har",M[i%4],0,{v:0.55});
+  if(i%2===1)T.bell(T.at(4),i%4===3?4:9,{kind:"qing",v:0.35});
+  T.qin(T.t,i%3===2?2:4,3,{v:0.35,orn:"nao"});
+  i++;yield 8;
+ }
+}};
+/* 6. 结局: elegy, xiao lead over qin, slow bells */
+TR.ending={bpm:46,trim:0.479,rev:0.6,gen:function*(T){
+ T.drone(T.t,[-1,2,4],0.05,340);
+ const A=[[12,2],[11,1,"s"],[10,1,"s"],[9,3,"v"],[7,1]];
+ const B=[[9,1],[10,1,"s"],[12,2],[11,1.5,"s"],[10,0.5,"s"],[9,2,"v"]];
+ const C=[[12,1],[14,2,"s"],[13,1,"s"],[12,2],[11,1,"s"],[12,1,"s"],[10,4,"v"]];
+ const K=[[9,2],[7,1,"s"],[8,1,"s"],[9,4,"v"]];
+ let loop=0;
+ while(true){
+  T.bell(T.t,4,{v:0.6});T.line("qin",[[4,2,"nao"],[7,2],[9,4,"yin"]],0,{v:0.55});yield 8;
+  T.line("xiao",A,0);T.line("qin",[[4,4],[2,4]],0,{v:0.4});yield 8;
+  T.line("qin",loop?vary(T,[[12,1],[11,1],[9,2,"yin"],[7,1],[8,1],[9,2,"nao"]],0.4):[[12,1],[11,1],[9,2,"yin"],[7,1],[8,1],[9,2,"nao"]],0);yield 8;
+  T.line("xiao",B,0);T.line("qin",[[3,4],[4,4]],0,{v:0.4});T.bell(T.at(4),9,{kind:"qing",v:0.3});yield 8;
+  T.line("xiao",C,0);T.line("qin",[[7,4],[3,2],[5,4]],0,{v:0.4});yield 12;
+  T.line("har",[[14,2],[12,2],[11,2],[9,2]],0,{v:0.5});yield 8;
+  T.line("xiao",K,0);T.line("qin",[[4,2],[2,2],[4,4,"yin"]],0,{v:0.45});T.bell(T.at(4),4,{v:0.45});yield 10;
+  loop++;
+ }
+}};
+/* stingers (one-shot) */
+TR.win={bpm:96,trim:0.56,rev:0.5,noCap:true,gen:function*(T){
+ T.drum(T.t,"big",0.9);T.drum(T.at(0.33),"big",0.8);T.drum(T.at(0.66),"big",0.85);T.drum(T.at(1.5),"big",1);
+ T.strum(T.at(1.5),[5,7,10,12],0.85);
+ [[10,1.5],[12,1.83],[13,2.16],[15,2.5]].forEach(x=>T.bell(T.at(x[1]),x[0],{v:0.6,pan:0.1}));
+ T.trem(T.at(2.5),15,2.2,{v:0.55});T.bell(T.at(4.2),5,{v:0.7});T.qin(T.at(4.2),10,3,{v:0.7,orn:"yin"});
+ yield 8;
+}};
+TR.lose={bpm:60,trim:0.716,rev:0.6,noCap:true,gen:function*(T){
+ T.drum(T.t,"big",0.7);T.bell(T.at(0.02),4,{v:0.65});T.bell(T.at(1),7,{kind:"qing",v:0.35});
+ T.qin(T.at(0.5),9,2.5,{v:0.7,orn:"down"});T.qin(T.at(2),7,3,{v:0.6,orn:"nao"});
+ T.xiao(T.at(2.5),[[9,1.5],[8,0.5,"s"],[7,2.5,"v"]],{v:0.5});
+ T.drum(T.at(3),"big",0.4);
+ yield 8;
+}};
+
+/* ======================= live director ======================= */
+const LS=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
+const st={E:null,cur:null,curName:"",want:"",wantSince:0,lastSwitch:0,timer:0,poll:0,musicVol:+(LS("hmql_music")||"60"),
+ hold:0,battleFin:false,battleMonth:-99,tense:false,tenseCand:false,tenseSince:0,ext:null,hidden:false};
+function isMuted(){try{return typeof muted!=="undefined"&&!!muted}catch(e){return false}}
+function sfxVol(){const v=LS("hmql_volume");return v==null?0.42:Math.max(0,Math.min(1,+v/100))}
+function musicTarget(){return isMuted()||st.hidden?0:Math.pow(st.musicVol/100,1.4)*0.9}
+function applyGains(){
+ const E=st.E;if(!E)return;const now=E.ctx.currentTime;
+ E.out.gain.cancelScheduledValues(now);E.out.gain.setTargetAtTime(musicTarget(),now,0.06);
+ try{if(typeof masterGain!=="undefined"&&masterGain)masterGain.gain.setTargetAtTime(isMuted()?0:sfxVol(),now,0.03)}catch(e){}
+}
+function vis(id,cls){const e=document.getElementById(id);if(!e)return false;
+ if(cls)return e.classList.contains(cls);return !e.classList.contains("hidden")}
+function hasS(){try{return typeof S!=="undefined"&&!!S}catch(e){return false}}
+function hasB(){try{return typeof B!=="undefined"&&!!B}catch(e){return false}}
+function monthIdx(){return hasS()?(S.y*12+S.m):0}
+function myFac(){try{return typeof myFaction==="function"?myFaction():(S.liege||"free")}catch(e){return "free"}}
+function hostile(a,b){if(!a||!b||a===b||a==="free"||b==="free")return false;return (a==="yellow")!==(b==="yellow")}
+function tensionScore(){
+ /* 2+ = 告急: hostile neighbour that outguns us, low grain, high divergence, or a battle this/last month */
+ if(!hasS())return 0;let s=0;const me=myFac();
+ try{const c=city(S.city);let adj=0,maxDef=0;
+  for(const n of c.adj){const cs=S.cities[n];if(cs&&hostile(me,cs.owner)){adj++;maxDef=Math.max(maxDef,+cs.def||0)}}
+  if(adj>=1)s+=1;if(adj>=1&&S.troops<maxDef*0.6)s+=1;
+ }catch(e){}
+ if(S.grain<Math.max(300,S.troops*0.12))s+=1;
+ if((S.deviation||0)>=70)s+=1;
+ if(monthIdx()-st.battleMonth<=1)s+=2;
+ return s;
+}
+function desired(){
+ const scr=document.body.dataset.screen||"title";
+ if(vis("endingOverlay")||(hasS()&&S.ended&&scr!=="title"&&scr!=="pick"))return "ending";
+ const inBattle=hasB()&&scr==="battle";
+ if(inBattle&&!B.finished)return "battle";
+ if(scr==="title"||scr==="pick"||!hasS())return "title";
+ if(vis("v25Choice","on")||vis("v21Modal","on")||document.getElementById("v37Modal")||document.querySelector(".v40Modal.f2News:not(.v40-held)"))return "event";
+ const nowMs=performance.now(),cand=tensionScore()>=2;
+ if(cand!==st.tenseCand){st.tenseCand=cand;st.tenseSince=nowMs}
+ if(cand!==st.tense&&nowMs-st.tenseSince>(cand?1500:8000))st.tense=cand;
+ if(st.tense)return "tense";
+ const f=myFac();return f==="han"?"calm_han":f==="yellow"?"calm_yellow":"calm_wild";
+}
+function switchTo(name){
+ const E=st.E;if(!E||name===st.curName)return;
+ const fade=name==="battle"||name==="event"?1.0:(st.curName==="event"?1.2:1.8);
+ if(st.cur)st.cur.dispose(fade);
+ st.cur=name?E.start(name,{},E.ctx.currentTime+0.06,fade):null;st.curName=name;st.lastSwitch=performance.now();E.pump(E.ctx.currentTime);
+}
+function stinger(name){const E=st.E;if(!E)return;const t=E.start(name,{},E.ctx.currentTime+0.05,0.02);E.pump(E.ctx.currentTime);setTimeout(()=>t.dispose(0.6),9000)}
+function poll(){
+ const E=st.E;if(!E)return;
+ if(E.ctx.state!=="running"||st.hidden)return;
+ /* battle bookkeeping: intensity, order pauses, result stinger */
+ if(hasB()&&B.phase==="live"){
+  st.battleMonth=monthIdx();
+  if(!B.finished)st.battleFin=false;
+  if(st.cur&&st.curName==="battle"){const t=+B.t||0,next=[16,34,52].find(x=>x>=t)||72;
+   st.cur.param.paused=!!B.paused;st.cur.param.I=Math.min(1,0.2+t/72*0.5+(next-t<=5?0.3:0))}
+  if(B.finished&&!st.battleFin){st.battleFin=true;
+   let won=false;try{const m=document.getElementById("battleMsg"),dr=m&&m.getAttribute("data-result"),tx=m?m.textContent:"";
+    won=dr?/胜|Won/.test(dr):/大捷|Victory|得胜|攻克|拿下|win/i.test(tx)}catch(e){}
+   stinger(won?"win":"lose");st.hold=performance.now()+4500;
+   if(st.cur&&st.curName==="battle"){st.cur.dispose(1.2);st.cur=null;st.curName=""}
+  }
+ }
+ let w=desired();
+ if(performance.now()<st.hold&&w!=="ending")w="";
+ if(w!==st.want){st.want=w;st.wantSince=performance.now()}
+ const stable=performance.now()-st.wantSince;
+ const need=(w==="battle"||w==="ending")?0:(st.curName==="event"&&w!=="event")?700:w==="event"?250:600;
+ if(w!==st.curName&&stable>=need&&(w!==""||st.curName!=="")){if(w==="")switchTo("");else switchTo(w)}
+ if(st.ext)st.ext();
+}
+function tick(){if(st.E&&!st.hidden)st.E.pump(st.E.ctx.currentTime)}
+function init(){
+ if(st.E)return true;
+ let ac=null;try{ac=typeof AC!=="undefined"?AC:null}catch(e){}
+ if(!ac)return false;
+ /* retire the old sparse-pluck BGM loop; keep wind ambience + all sfx */
+ try{if(typeof bgmTimer!=="undefined"&&bgmTimer&&bgmTimer!==-1){clearInterval(bgmTimer)}bgmTimer=-1}catch(e){}
+ try{if(typeof windNodes!=="undefined"&&windNodes&&windNodes.src)windNodes.src.playbackRate.value=1}catch(e){}
+ st.E=Engine(ac,ac.destination);st.E.out.gain.value=0;
+ applyGains();
+ st.timer=setInterval(tick,100);st.poll=setInterval(poll,400);
+ poll();
+ return true;
+}
+if(typeof ensureAudio==="function"){
+ const _ea=ensureAudio;
+ ensureAudio=function(){const r=_ea.apply(this,arguments);try{if(!st.E){if(init()){}}}catch(e){console.error("v40 audio init",e)}return r};
+}
+/* old code resets masterGain to 0.42 on unmute; reapply our volumes after any sound toggle */
+document.addEventListener("click",e=>{
+ if(e.target.closest&&e.target.closest("#soundBtn,#pickSoundBtn,#v14TitleSound,#v14SetSound"))setTimeout(applyGains,0);
+});
+setInterval(()=>{if(st.E){const m=isMuted();if(m!==st._m){st._m=m;applyGains()}}},500);
+document.addEventListener("visibilitychange",()=>{
+ st.hidden=document.hidden;const E=st.E;if(!E)return;
+ if(document.hidden){applyGains();setTimeout(()=>{if(document.hidden&&E.ctx.state==="running")E.ctx.suspend().catch(()=>{})},250)}
+ else{E.ctx.resume().catch(()=>{});E.tracks.forEach(t=>{if(t.t<E.ctx.currentTime)t.t=E.ctx.currentTime+0.05});applyGains()}
+});
+
+/* ---------------- settings: 音乐 / 音效 split ---------------- */
+function T2(zh,en){try{return typeof L==="function"?L(zh,en):(lang==="en"?en:zh)}catch(e){return zh}}
+function settingsUI(){
+ const v21=document.getElementById("v21Volume");if(!v21)return;
+ const row=v21.closest(".v21-setRow");if(!row)return;
+ const lab=row.querySelector('[data-v21="volT"]');
+ const want=T2("音效","Sound effects");if(lab&&lab.textContent!==want)lab.textContent=want;
+ v21.setAttribute("aria-label",want);
+ let mr=document.getElementById("v40MusicRow");
+ if(!mr){
+  mr=document.createElement("div");mr.className="v21-setRow";mr.id="v40MusicRow";
+  mr.innerHTML='<b id="v40MusicT"></b><input type="range" id="v40Music" min="0" max="100" step="5">';
+  row.parentNode.insertBefore(mr,row);
+  const sl=mr.querySelector("#v40Music");sl.value=String(st.musicVol);
+  sl.addEventListener("input",()=>{st.musicVol=+sl.value;try{localStorage.setItem("hmql_music",sl.value)}catch(e){}applyGains()});
+  v21.addEventListener("input",()=>setTimeout(applyGains,0));
+ }
+ const mt=T2("音乐","Music"),t=document.getElementById("v40MusicT");if(t&&t.textContent!==mt)t.textContent=mt;
+ const sl=document.getElementById("v40Music");if(sl)sl.setAttribute("aria-label",mt);
+}
+settingsUI();
+new MutationObserver(()=>{if(document.body.dataset.screen==="settings")setTimeout(settingsUI,160)})
+ .observe(document.body,{attributes:true,attributeFilter:["data-screen"]});
+document.addEventListener("click",e=>{if(e.target.closest&&e.target.closest("#langBtn,#v14Lang,[data-lang]"))setTimeout(settingsUI,200)});
+
+/* ---------------- offline render (previews / tests) ---------------- */
+function render(name,secs,o){
+ o=o||{};const sr=o.sr||44100,oc=new OfflineAudioContext(2,Math.floor(sr*secs),sr);
+ const E=Engine(oc,oc.destination);E.out.gain.value=o.gain||1;
+ const T=E.start(name,{seed:o.seed||7},0.05,o.fade||0.6);
+ let guard=0;
+ while(!T.done&&T.t<secs&&guard++<5000){if(o.I)T.param.I=o.I(T.t);if(o.P)T.param.paused=o.P(T.t);T.step()}
+ if(o.sting!=null){const s=E.start(o.stingName||"win",{seed:3},o.sting,0.02);s.step();
+  T.g.gain.setValueAtTime(1,o.sting);T.g.gain.linearRampToValueAtTime(0,o.sting+1.2)}
+ return oc.startRendering().then(buf=>({buf,maxVoices:E.maxVoices}));
+}
+function wavB64(buf){
+ const ch=buf.numberOfChannels,n=buf.length,sr=buf.sampleRate,b=new ArrayBuffer(44+n*ch*2),v=new DataView(b);
+ const ws=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+ ws(0,"RIFF");v.setUint32(4,36+n*ch*2,true);ws(8,"WAVE");ws(12,"fmt ");v.setUint32(16,16,true);v.setUint16(20,1,true);
+ v.setUint16(22,ch,true);v.setUint32(24,sr,true);v.setUint32(28,sr*ch*2,true);v.setUint16(32,ch*2,true);v.setUint16(34,16,true);
+ ws(36,"data");v.setUint32(40,n*ch*2,true);
+ const d=[];for(let c=0;c<ch;c++)d.push(buf.getChannelData(c));let o=44;
+ for(let i=0;i<n;i++)for(let c=0;c<ch;c++){const s=Math.max(-1,Math.min(1,d[c][i]));v.setInt16(o,s<0?s*0x8000:s*0x7fff,true);o+=2}
+ const u=new Uint8Array(b);let s="";for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s);
+}
+window.__v40audio={st,render,wavB64,tracks:Object.keys(TR),hz,
+ info:()=>({ready:!!st.E,track:st.curName,want:st.want,voices:st.E?st.E.voices:0,maxVoices:st.E?st.E.maxVoices:0,late:st.E?st.E.late:0,
+  live:st.E?st.E.tracks.length:0,music:st.musicVol,gain:st.E?st.E.out.gain.value:0,state:st.E?st.E.ctx.state:"none",tension:tensionScore()}),
+ force:n=>switchTo(n)};
+/* if audio was already unlocked before this layer ran */
+try{if(typeof AC!=="undefined"&&AC)init()}catch(e){}
+
+}catch(e){console.error("v40 audio",e)}
+})();
+</script>
 </body>
 </html>
